@@ -1,380 +1,515 @@
-"""Game engine for managing exploration and navigation with full map integration."""
+"""Game engine — location-to-location movement across all 42 places."""
 
 import random
 from characters.hero import ram
 from systems.order_management import OrderManager
+from systems.room_manager import RoomManager
 from town.map_data import LOCATIONS, get_location
 from systems.weather import TimeOfDaySystem, WeatherSystem
-from town.travel_system import TravelSystem, NavigationHelper
-from town.hazards import get_hazard
+# from town.travel_system import TravelSystem, NavigationHelper
+
+
+# ---------------------------------------------------------------------------
+# Full location graph  (all 42 places, bidirectional)
+#
+# Layout (south → north):
+#
+#   RIVERBANK ──── MARKET ──── RAILWAY
+#       |             |            |
+#    OLDTOWN ──── INDUSTRIAL ──────┘
+#                     |
+#                 GREENHILLS
+#
+# Within each zone locations are wired street-by-street.
+# Cross-zone edges are marked with a comment.
+# ---------------------------------------------------------------------------
+
+LOCATION_CONNECTIONS: dict[str, dict[str, str]] = {
+
+    # ── RAILWAY ────────────────────────────────────────────────────────────
+    # express_office is the start; station is the zone hub
+    "express_office":       {"north": "station",
+                             "east":  "police_booth"},
+    "station":              {"south": "express_office",
+                             "west":  "tea_stall_station",
+                             "east":  "police_booth",
+                             # cross-zone edges
+                             "north": "freight_office",         # → industrial
+                             "northwest": "vegetable_market",   # → market
+                             "southeast": "freight_office"},    # symmetric back
+    "tea_stall_station":    {"east":  "station"},
+    "police_booth":         {"west":  "express_office",
+                             "south": "station"},               # backtrack
+
+    # ── MARKET ─────────────────────────────────────────────────────────────
+    "vegetable_market":     {"southeast": "station",          # → railway
+                             "north": "flower_shop",
+                             "east":  "chai_stall",
+                             "west":  "restaurant"},
+    "flower_shop":          {"south": "vegetable_market",
+                             "east":  "chai_stall",
+                             "west":  "chai_stall",
+                             "north": "sweets"},
+    "chai_stall":           {"west":  "vegetable_market",
+                             "east":  "flower_shop",
+                             "south": "tea_shop",
+                             "north": "post_office"},
+    "restaurant":           {"east":  "vegetable_market",
+                             "north": "pharmacy",
+                             "west":  "clock_tower",          # → oldtown
+                             "south": "tea_shop"},
+    "pharmacy":             {"south": "restaurant",
+                             "east":  "post_office",
+                             "north": "library"},
+    "post_office":          {"west":  "pharmacy",
+                             "south": "chai_stall",
+                             "east":  "electronics",
+                             "north": "sweets"},
+    "sweets":               {"south": "flower_shop",
+                             "west":  "post_office",
+                             "north": "library"},
+    "tea_shop":             {"north": "chai_stall",
+                             "west":  "restaurant",
+                             "east":  "electronics"},
+    "electronics":          {"west":  "post_office",
+                             "south": "tea_shop",
+                             "north": "library"},
+    "library":              {"south": "pharmacy",
+                             "west":  "sweets",
+                             "east":  "electronics",
+                             "north": "grandma_house"},       # → riverbank
+
+    # ── RIVERBANK ──────────────────────────────────────────────────────────
+    "grandma_house":        {"south": "library",              # → market
+                             "east":  "bakery",
+                             "north": "mehta_house"},
+    "bakery":               {"west":  "grandma_house",
+                             "east":  "well",
+                             "north": "temple"},
+    "well":                 {"west":  "bakery",
+                             "east":  "flood_station",
+                             "south": "school"},
+    "flood_station":        {"west":  "well"},
+    "temple":               {"south": "bakery",
+                             "east":  "school"},
+    "mehta_house":          {"south": "grandma_house",
+                             "east":  "kapoor_house"},
+    "kapoor_house":         {"west":  "mehta_house",
+                             "south": "school"},
+    "school":               {"north": "well",
+                             "west":  "temple",
+                             "east":  "kapoor_house",
+                             "south": "clock_tower"},         # → oldtown
+
+    # ── OLD TOWN ───────────────────────────────────────────────────────────
+    "clock_tower":          {"east":  "restaurant",           # → market
+                             "north": "school",               # → riverbank
+                             "south": "antique_shop",
+                             "west":  "historic_post"},
+    "historic_post":        {"east":  "clock_tower",
+                             "north": "abandoned_well",
+                             "south": "oldtown_bakery"},
+    "antique_shop":         {"north": "clock_tower",
+                             "east":  "house_of_doors"},
+    "abandoned_well":       {"south": "historic_post",
+                             "east":  "house_of_doors"},
+    "oldtown_bakery":       {"north": "historic_post",
+                             "east":  "warehouses"},          # → industrial
+    "house_of_doors":       {"west":  "antique_shop",
+                             "north": "abandoned_well",
+                             "east":  "museum"},
+    "museum":               {"west":  "house_of_doors",
+                             "north": "garage"},              # → industrial
+
+    # ── INDUSTRIAL ─────────────────────────────────────────────────────────
+    "warehouses":           {"west":  "oldtown_bakery",       # → oldtown
+                             "north": "freight_office",
+                             "east":  "cold_storage",
+                             "south": "checkpost",            # → greenhills
+                             "southwest": "garage"},
+    "cold_storage":         {"west":  "warehouses",
+                             "east":  "freight_office",
+                             "north": "steel_factory"},
+    "freight_office":       {"west":  "cold_storage",
+                             "south": "warehouses",
+                             "southeast": "station",          # → railway
+                             "north": "power_plant"},
+    "steel_factory":        {"south": "cold_storage",
+                             "west":  "garage",
+                             "east":  "abandoned_warehouse"},
+    "garage":               {"east":  "steel_factory",
+                             "north": "warehouses",
+                             "south": "museum"},              # → oldtown
+    "abandoned_warehouse":  {"west":  "steel_factory",
+                             "north": "power_plant"},
+    "power_plant":          {"south": "freight_office",
+                             "west":  "abandoned_warehouse"},
+
+    # ── GREEN HILLS ────────────────────────────────────────────────────────
+    "checkpost":            {"south": "warehouses",           # → industrial
+                             "north": "farm",
+                             "east":  "rest_house"},
+    "farm":                 {"south": "checkpost",
+                             "east":  "rest_house"},
+    "rest_house":           {"west":  "farm",
+                             "south": "checkpost",
+                             "east":  "temple_hills"},
+    "temple_hills":         {"west":  "rest_house",
+                             "south": "forest_hut"},
+    "forest_hut":           {"north": "temple_hills",
+                             "west":  "bunker"},
+    "bunker":               {"east":  "forest_hut"},
+}
 
 
 class GameEngine:
-    """Main game engine with full map, weather, and time integration."""
-    
+    """Main game engine — location-graph movement + room interiors."""
+
     def __init__(self, player):
         self.player = player
-        self.current_location = "express_office"  # Start at Ram's base
+        self.current_location = "express_office"
         self.player.set_location(self.current_location)
-        
-        # Initialize systems
-        self.order_manager = OrderManager()
-        self.time_system = TimeOfDaySystem(10)  # Start at 10 AM
+
+        self.order_manager  = OrderManager()
+        self.time_system    = TimeOfDaySystem(10)
         self.weather_system = WeatherSystem()
-        self.travel_system = TravelSystem()
-        self.nav_helper = NavigationHelper(self.travel_system)
-        
-        # Game state
-        self.current_order = None
-        self.has_item = False
-        self.current_item = None
-        self.reputation = 0.0
+        # self.travel_system  = TravelSystem()
+        # self.nav_helper     = NavigationHelper(self.travel_system)
+        self.room_manager   = RoomManager()
+
+        self.current_order    = None
+        self.has_item         = False
+        self.current_item     = None
+        self.reputation       = 0.0
         self.distance_traveled = 0
-        
-        # Get first order
+
         self.current_order = self.order_manager.get_initial_order()
 
-    def describe_current_location(self):
-        """Describe current location with new map system."""
-        location = get_location(self.current_location)
-        if not location:
-            return f"❌ Unknown location: {self.current_location}"
-        
-        output = f"\n🗺️  [{location['zone'].upper()}]\n"
-        output += f"📍 {location['name']}\n"
-        output += f"   {location['description']}\n"
-        
-        # Show NPCs
-        if location.get('npcs'):
-            output += f"\n   👥 NPCs: {', '.join(location['npcs'])}\n"
-        
-        # Show hazards in this location
-        if location.get('hazards'):
-            output += f"   ⚠️  Hazards here: {', '.join(location['hazards'])}\n"
-        
-        # Show special notes
-        if location.get('special'):
-            output += f"   ⭐ {location['special']}\n"
-        
-        # Show reward for deliveries from here
-        if location.get('base_reward'):
-            output += f"   💰 Base reward: ${location['base_reward']}\n"
-        
-        return output
+    # ------------------------------------------------------------------
+    # Describe location
+    # ------------------------------------------------------------------
 
-    def move(self, direction):
-        """Move to adjacent location using real map system."""
-        direction_lower = direction.lower()
-        
-        # Map connections - simplified for navigation
-        connections = self._get_zone_connections()
-        current_zone = get_location(self.current_location)['zone']
-        
-        if current_zone not in connections or direction_lower not in connections[current_zone]:
-            available = ", ".join(connections.get(current_zone, {}).keys())
-            return f"❌ You cannot go {direction}. Available directions: {available or 'none'}"
-        
-        destination_zone = connections[current_zone][direction_lower]
-        
-        # Find a good location in destination zone
-        destination_location = self._find_location_in_zone(destination_zone)
-        if not destination_location:
-            return f"❌ Cannot find destination in {destination_zone}"
-        
-        # Calculate travel time with all modifiers
-        travel_time, hazard_messages = self.travel_system.calculate_travel_time(
-            self.current_location,
-            destination_location,
-            self.weather_system.current_weather,
-            self.time_system.get_period(),
-            get_location(self.current_location).get('hazards', [])
-        )
-        
-        # Advance time
-        time_minutes = travel_time / 60
-        self.time_system.advance_time(time_minutes)
-        self.distance_traveled += travel_time / 60
-        
-        # Maybe change weather
+    def describe_current_location(self) -> str:
+        if self.room_manager.is_inside():
+            return self.room_manager.look()
+
+        loc = get_location(self.current_location)
+        if not loc:
+            return f"❌ Unknown location: {self.current_location}"
+
+        out  = f"\n🗺️  [{loc['zone'].upper()}]\n"
+        out += f"📍 {loc['name']}\n"
+        out += f"   {loc['description']}\n"
+
+        if loc.get('npcs'):
+            out += f"\n   👥 NPCs: {', '.join(loc['npcs'])}\n"
+        if loc.get('hazards'):
+            out += f"   ⚠️  Hazards: {', '.join(loc['hazards'])}\n"
+        if loc.get('special'):
+            out += f"   ⭐ {loc['special']}\n"
+        if loc.get('base_reward'):
+            out += f"   💰 Base reward: ${loc['base_reward']}\n"
+
+        # Show exits with destination names
+        exits = LOCATION_CONNECTIONS.get(self.current_location, {})
+        if exits:
+            out += "\n   🛣️  Exits:\n"
+            for direction, dest_key in exits.items():
+                dest = get_location(dest_key)
+                dest_name = dest['name'] if dest else dest_key
+                out += f"      {direction:12s} → {dest_name}\n"
+
+        if self.current_location in self.room_manager._buildings:
+            out += "\n   🚪 Type 'enter' to go inside.\n"
+
+        return out
+
+    # ------------------------------------------------------------------
+    # Outdoor movement — location to location
+    # ------------------------------------------------------------------
+
+    def move(self, direction: str) -> str:
+        if self.room_manager.is_inside():
+            return (
+                "❌ You are inside a building. "
+                "Use room directions or type 'exit' to leave."
+            )
+
+        exits = LOCATION_CONNECTIONS.get(self.current_location, {})
+        dest_key = exits.get(direction.lower())
+
+        if not dest_key:
+            available = ", ".join(exits.keys()) or "none"
+            return (
+                f"❌ Cannot go '{direction}' from here.\n"
+                f"   Available exits: {available}"
+            )
+
+        dest_loc = get_location(dest_key)
+        if not dest_loc:
+            return f"❌ Destination '{dest_key}' not found in map data."
+
+       
+       
         self.weather_system.next_delivery()
+
+        self.current_location = dest_key
+        self.player.set_location(dest_key)
         
-        # Update location
-        self.current_location = destination_location
-        self.player.set_location(destination_location)
-        self.nav_helper.add_visited(destination_location)
+
+        response  = f"\n🚴 {self.player.name} heads {direction.upper()}\n"
+        response += f"   📍 Arrived: {dest_loc['name']} [{dest_loc['zone'].upper()}]\n"
         
-        # Build response
-        dest_loc = get_location(destination_location)
-        response = f"\n🚴 {self.player.name} travels {direction.upper()} to {dest_loc['zone'].upper()}\n"
-        response += f"   ⏱️  Travel time: {travel_time//60}m {travel_time%60}s\n"
-        response += f"   🕐 Current time: {self.time_system.get_time_string()}\n"
+        response += f"   🕐 Time:    {self.time_system.get_time_string()}\n"
         response += f"   🌤️  Weather: {self.weather_system.get_weather_string()}\n"
+
         
-        # Show hazards encountered
-        if hazard_messages:
-            response += f"\n   ⚠️  During travel:\n"
-            for msg in hazard_messages:
-                response += f"   {msg}\n"
-        
-        # Random new order chance
-        if random.random() < 0.25 and len(self.order_manager.get_active_orders()) == 0:
+        if dest_key in self.room_manager._buildings:
+            response += f"\n   🚪 Tip: type 'enter' to go inside.\n"
+
+        if random.random() < 0.25 and not self.order_manager.get_active_orders():
             new_order = self.order_manager.get_random_order()
             if new_order:
                 self.current_order = new_order
                 response += f"\n📬 NEW ORDER!\n{self.current_order}\n"
-        
+
         return response
 
-    def _get_zone_connections(self):
-        """Define how zones connect to each other."""
-        return {
-            "market": {
-                "north": "industrial",
-                "south": "riverbank",
-                "west": "oldtown",
-                "east": "railway"
-            },
-            "riverbank": {
-                "north": "market",
-                "west": "oldtown",
-                "east": "railway"
-            },
-            "oldtown": {
-                "east": "market",
-                "south": "riverbank",
-                "north": "industrial"
-            },
-            "industrial": {
-                "south": "market",
-                "west": "oldtown",
-                "north": "greenhills",
-                "east": "railway"
-            },
-            "greenhills": {
-                "south": "industrial",
-                "east": "railway"
-            },
-            "railway": {
-                "west": "market",
-                "north": "industrial",
-                "south": "riverbank"
-            }
-        }
+    # ------------------------------------------------------------------
+    # Room / building actions
+    # ------------------------------------------------------------------
 
-    def _find_location_in_zone(self, zone_key):
-        """Find a major location in a zone."""
-        for key, loc in LOCATIONS.items():
-            if loc['zone'] == zone_key and loc['type'] in ['pickup', 'delivery', 'pickup_delivery']:
-                return key
-        # Fallback to any location in zone
-        for key, loc in LOCATIONS.items():
-            if loc['zone'] == zone_key:
-                return key
-        return None
+    def room_move(self, direction: str) -> str:
+        return self.room_manager.move(direction)
 
-    def pickup(self):
-        """Pick up item at current location."""
+    def enter_building(self) -> str:
+        if self.room_manager.is_inside():
+            return "ℹ️  Already inside. Type 'exit' to leave."
+        return self.room_manager.enter(self.current_location)
+
+    def exit_building(self) -> str:
+        if not self.room_manager.is_inside():
+            return "ℹ️  You are already outside."
+        msg = self.room_manager.exit_building()
+        return msg + "\n" + self.describe_current_location()
+
+    def examine_item(self, item_name: str) -> str:
+        return self.room_manager.examine(item_name)
+
+    def take_item(self, item_name: str) -> str:
+        return self.room_manager.take(item_name, self.player.inventory)
+
+    def talk_to(self, npc_name: str) -> str:
+        return self.room_manager.talk(npc_name)
+
+    def unlock_room(self, room_id: str) -> str:
+        return self.room_manager.unlock(room_id, self.player.inventory)
+
+    def list_rooms(self) -> str:
+        return self.room_manager.list_rooms()
+
+    # ------------------------------------------------------------------
+    # Deliveries
+    # ------------------------------------------------------------------
+
+    def pickup(self) -> str:
         if not self.current_order:
             return "❌ No active order. Type 'orders' to check."
-        
         if self.current_order.status != "pending":
             return f"❌ Order already picked up. Status: {self.current_order.status}"
-        
-        # Check if we're at the right location
+
         current_loc = get_location(self.current_location)
         if current_loc['name'] != self.current_order.pickup_location:
-            return f"❌ Wrong location! Need to go to: {self.current_order.pickup_location}"
-        
+            return f"❌ Wrong location! Go to: {self.current_order.pickup_location}"
         if current_loc['type'] not in ['pickup', 'pickup_delivery']:
-            return f"❌ Cannot pickup from {current_loc['name']} (not a pickup point)"
-        
-        # Pickup
-        self.order_manager.pickup_item(self.current_order)
-        self.has_item = True
-        self.current_item = self.current_order.item
-        
-        response = f"✅ You pick up: {self.current_item}\n"
-        response += f"   📍 Deliver to: {self.current_order.delivery_location}\n"
-        response += f"   💰 Reward: ${self.current_order.reward}\n"
-        
-        return response
+            return f"❌ {current_loc['name']} is not a pickup point."
 
-    def deliver(self):
-        """Complete delivery at destination."""
+        self.order_manager.pickup_item(self.current_order)
+        self.has_item    = True
+        self.current_item = self.current_order.item
+
+        return (
+            f"✅ Picked up: {self.current_item}\n"
+            f"   📍 Deliver to: {self.current_order.delivery_location}\n"
+            f"   💰 Reward: ${self.current_order.reward}\n"
+        )
+
+    def deliver(self) -> str:
         if not self.current_order:
             return "❌ No active order."
-        
         if self.current_order.status != "picked_up":
-            return "❌ Haven't picked up the item yet. Use 'pickup' command."
-        
-        # Check if we're at the right location
+            return "❌ Item not picked up yet. Use 'pickup' first."
+
         current_loc = get_location(self.current_location)
         if current_loc['name'] != self.current_order.delivery_location:
-            return f"❌ Wrong location! Need to go to: {self.current_order.delivery_location}"
-        
+            return f"❌ Wrong location! Go to: {self.current_order.delivery_location}"
         if current_loc['type'] not in ['delivery', 'pickup_delivery']:
-            return f"❌ Cannot deliver to {current_loc['name']} (not a delivery point)"
-        
-        # Complete delivery
+            return f"❌ {current_loc['name']} is not a delivery point."
+
         self.order_manager.complete_delivery(self.current_order)
-        self.has_item = False
+        self.has_item     = False
         self.current_item = None
-        
-        reward = self.current_order.reward
-        total_earnings = self.order_manager.get_total_earnings()
-        completed = self.order_manager.get_completed_count()
-        
-        response = f"✅ Delivery complete!\n"
-        response += f"   💰 +${reward} (Total: ${total_earnings})\n"
-        response += f"   📊 Deliveries: {completed}\n"
-        
-        # Get next order
-        if len(self.order_manager.get_active_orders()) == 0:
+
+        reward   = self.current_order.reward
+        response = (
+            f"✅ Delivery complete!\n"
+            f"   💰 +${reward} (Total: ${self.order_manager.get_total_earnings()})\n"
+            f"   📊 Deliveries: {self.order_manager.get_completed_count()}\n"
+        )
+
+        if not self.order_manager.get_active_orders():
             new_order = self.order_manager.get_random_order()
             if new_order:
                 self.current_order = new_order
                 response += f"\n📬 NEW ORDER:\n{new_order}\n"
-                response += f"   Pickup: {new_order.pickup_location}\n"
-                response += f"   Delivery: {new_order.delivery_location}\n"
             else:
                 self.current_order = None
-                response += f"\n✨ All orders completed!"
-        
+                response += "\n✨ All orders completed!"
+
         return response
 
-    def show_status(self):
-        """Show player status with all systems."""
-        response = f"\n{'='*50}\n"
-        response += f"👤 {self.player.name} - Delivery Person\n"
-        response += f"{'='*50}\n"
-        
-        # Status
-        response += f"❤️  Health: {self.player.health}\n"
-        response += f"⚔️  Strength: {self.player.strength}\n"
-        
-        # Location & Time
-        current_loc = get_location(self.current_location)
-        response += f"📍 Location: {current_loc['name']} ({current_loc['zone'].upper()})\n"
-        response += f"🕐 Time: {self.time_system.get_time_string()}\n"
-        response += f"🌤️  Weather: {self.weather_system.get_weather_string()}\n"
-        
-        # Inventory
-        if self.has_item:
-            response += f"📦 Carrying: {self.current_item}\n"
-        else:
-            response += f"📦 Inventory: Empty\n"
-        
-        # Earnings
-        response += f"💰 Total Earnings: ${self.order_manager.get_total_earnings()}\n"
-        response += f"📊 Deliveries: {self.order_manager.get_completed_count()}\n"
-        response += f"🏆 Reputation: {self.reputation:.1f}\n"
-        
-        response += f"{'='*50}\n"
-        return response
+    # ------------------------------------------------------------------
+    # Info commands
+    # ------------------------------------------------------------------
 
-    def show_orders(self):
-        """Show active orders."""
+    def show_status(self) -> str:
+        loc = get_location(self.current_location)
+        r  = f"\n{'='*50}\n"
+        r += f"👤 {self.player.name} — Delivery Person\n"
+        r += f"{'='*50}\n"
+        r += f"❤️  Health:   {self.player.health}\n"
+        r += f"⚔️  Strength: {self.player.strength}\n"
+        r += f"📍 Location: {loc['name']} [{loc['zone'].upper()}]\n"
+        if self.room_manager.is_inside():
+            room = self.room_manager._active.current_room
+            if room:
+                r += f"🏠 Room:     {room.name}\n"
+        r += f"🕐 Time:     {self.time_system.get_time_string()}\n"
+        r += f"🌤️  Weather:  {self.weather_system.get_weather_string()}\n"
+        r += f"📦 Carrying: {self.current_item or 'nothing'}\n"
+        if self.player.inventory:
+            r += f"🎒 Inventory: {', '.join(self.player.inventory)}\n"
+        r += f"💰 Earnings: ${self.order_manager.get_total_earnings()}\n"
+        r += f"📊 Deliveries: {self.order_manager.get_completed_count()}\n"
+        r += f"🏆 Reputation: {self.reputation:.1f}\n"
+        r += f"{'='*50}\n"
+        return r
+
+    def show_orders(self) -> str:
         active = self.order_manager.get_active_orders()
         if not active:
-            return "📭 No active orders. Check back later!"
-        
-        response = "📋 ACTIVE ORDERS:\n"
-        for order in active:
-            response += f"\n   Order #{order.order_id}: {order.item}\n"
-            response += f"   Pickup: {order.pickup_location}\n"
-            response += f"   Deliver to: {order.delivery_location}\n"
-            response += f"   Reward: ${order.reward}\n"
-            response += f"   Status: {order.status}\n"
-        
-        return response
+            return "📭 No active orders."
+        r = "📋 ACTIVE ORDERS:\n"
+        for o in active:
+            r += f"\n   #{o.order_id}: {o.item}\n"
+            r += f"   Pickup:  {o.pickup_location}\n"
+            r += f"   Deliver: {o.delivery_location}\n"
+            r += f"   Reward:  ${o.reward}  |  Status: {o.status}\n"
+        return r
 
-    def show_map_info(self):
-        """Show current zone information."""
-        current_loc = get_location(self.current_location)
-        zone_name = current_loc['zone']
-        
-        response = f"\n📍 Current Zone: {zone_name.upper()}\n"
-        response += "   Connected to:\n"
-        
-        connections = self._get_zone_connections()
-        for direction, dest_zone in connections.get(zone_name, {}).items():
-            response += f"   • {direction.capitalize()}: {dest_zone.upper()}\n"
-        
-        return response
+    def show_map_info(self) -> str:
+        """Show exits from current location with destination names."""
+        loc   = get_location(self.current_location)
+        exits = LOCATION_CONNECTIONS.get(self.current_location, {})
+        r  = f"\n📍 {loc['name']} [{loc['zone'].upper()}]\n"
+        r += "   Exits:\n"
+        for direction, dest_key in exits.items():
+            dest = get_location(dest_key)
+            name = dest['name'] if dest else dest_key
+            zone = f"[{dest['zone'].upper()}]" if dest else ""
+            r += f"      {direction:12s} → {name} {zone}\n"
+        return r
 
+
+# ---------------------------------------------------------------------------
+# start_game
+# ---------------------------------------------------------------------------
 
 def start_game():
-    """Start the game with full integration."""
     engine = GameEngine(ram)
-    
+
     print("\n" + "="*60)
     print(f"🚚 Welcome to Rampur Delivery Service, {ram.name}!")
     print("="*60)
-    print("\nYou are a delivery person in Rampur.")
-    print("Complete deliveries, explore the town, learn about culture!")
-    
     print(engine.show_status())
     print(engine.show_orders())
     print(engine.describe_current_location())
-    
-    commands = {
-        "north": lambda: engine.move("north"),
-        "south": lambda: engine.move("south"),
-        "east": lambda: engine.move("east"),
-        "west": lambda: engine.move("west"),
-        "look": engine.describe_current_location,
-        "map": engine.show_map_info,
-        "status": engine.show_status,
-        "orders": engine.show_orders,
-        "pickup": engine.pickup,
-        "deliver": engine.deliver,
-        "help": lambda: print_help(),
-        "quit": lambda: None,
+
+    ALL_DIRECTIONS = {
+        "north", "south", "east", "west",
+        "northeast", "northwest", "southeast", "southwest",
+        "in", "out", "upstairs", "downstairs", "back", "front",
     }
-    
+
+    def dispatch(command: str):
+        parts = command.strip().lower().split(None, 1)
+        verb  = parts[0] if parts else ""
+        arg   = parts[1] if len(parts) > 1 else ""
+
+        # Directions: route to room or outdoor movement
+        if verb in ALL_DIRECTIONS:
+            if engine.room_manager.is_inside():
+                return engine.room_move(verb)
+            return engine.move(verb)
+
+        if verb == "enter":   return engine.enter_building()
+        if verb == "exit":    return engine.exit_building()
+        if verb == "look":    return engine.describe_current_location()
+        if verb == "map":     return engine.show_map_info()
+        if verb == "status":  return engine.show_status()
+        if verb == "orders":  return engine.show_orders()
+        if verb == "pickup":  return engine.pickup()
+        if verb == "deliver": return engine.deliver()
+        if verb == "rooms":   return engine.list_rooms()
+        if verb == "help":    return print_help()
+        if verb == "quit":    return None
+
+        if verb == "examine" and arg: return engine.examine_item(arg)
+        if verb == "take"    and arg: return engine.take_item(arg)
+        if verb == "talk"    and arg: return engine.talk_to(arg)
+        if verb == "unlock"  and arg: return engine.unlock_room(arg)
+
+        return f"❌ Unknown command '{command}'. Type 'help' for commands."
+
     while True:
         command = input("\n> ").strip().lower()
-        
         if command == "quit":
-            earnings = engine.order_manager.get_total_earnings()
-            completed = engine.order_manager.get_completed_count()
             print(f"\n👋 Goodbye, {ram.name}!")
-            print(f"💼 Today's Summary:")
-            print(f"   📊 {completed} deliveries completed")
-            print(f"   💰 ${earnings} earned")
+            print(f"   {engine.order_manager.get_completed_count()} deliveries "
+                  f"| ${engine.order_manager.get_total_earnings()} earned")
             break
-        elif command in commands:
-            result = commands[command]()
-            if result:
-                print(result)
-        else:
-            print("❌ Unknown command. Type 'help' for available commands.")
+        result = dispatch(command)
+        if result:
+            print(result)
 
 
 def print_help():
-    """Print available commands."""
     print("""
-🎮 RAMPUR DELIVERY - COMMANDS:
+🎮 RAMPUR DELIVERY — COMMANDS
 
-Movement:
-  north/south/east/west - Move between zones
-  look                  - Describe current location
-  map                   - Show zone connections
+Outdoor movement (travels between individual locations):
+  north / south / east / west       Standard directions
+  northeast / northwest / ...       Diagonal directions (some locations)
+  map                               Show all exits from current spot
+
+Indoor (inside a building):
+  enter                             Enter building at current location
+  exit                              Step back outside
+  in / out / upstairs / downstairs  Room-specific directions
+  look                              Describe current room
+  examine <item>                    Inspect an item
+  take <item>                       Pick it up
+  talk <npc name>                   Talk to an NPC
+  unlock <room_id>                  Unlock a locked room
+  rooms                             List all rooms in this building
 
 Deliveries:
-  orders                - Show active delivery orders
-  pickup                - Pick up item at current location
-  deliver               - Complete delivery at destination
+  orders                            Show active orders
+  pickup                            Pick up at current location
+  deliver                           Complete delivery
 
-Information:
-  status                - Show player status & earnings
-  help                  - Show this help message
-  quit                  - Exit game
-
-💡 TIPS:
-  • Each zone has multiple locations
-  • Travel time varies by weather and time of day
-  • Complete deliveries to earn money
-  • Look around to learn about Rampur!
-    """)
-
+Info:
+  status                            Stats, location, inventory
+  help                              This message
+  quit                              Exit
+""")
